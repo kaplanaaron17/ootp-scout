@@ -363,6 +363,64 @@ argued with rather than just trusted. Writing `.xlsx` needs `openpyxl`; a `.csv`
 name stays dependency-free.
 
 
+## Will he reach his potential?
+
+The **Development** tab puts each player's current overall beside his
+potential and estimates his chance of getting there. It needs two imports of
+the same list: the ratings view and its **(Potential)** view. Players are
+matched by name, and anyone in only one of them is left out.
+
+| Column | Meaning |
+| --- | --- |
+| **OVR / POT / Gap** | Where he is, where the scout thinks he can get, and the distance |
+| **Exp peak** | The overall he is expected to top out at |
+| **Chance** | The chance he gets within half a grade of his potential |
+| **Closes** | The share of his gap the model expects him to close from here |
+| **WE, INT, Prone, Dev risk** | Work ethic, intelligence, injury proneness and OOTP's development risk, when the view carries them |
+
+Double-click a player for each tool on its own (Contact, Gap, Power, Eye,
+Avoid K for hitters; Stuff, Movement, Control for pitchers). **Check a player
+by hand…** answers for anyone without an import: type his age (years and
+days), overall, potential, any tools, and his personality.
+
+From the command line:
+
+```bash
+python -m ootp_scout develop                    # the league, best chance first
+python -m ootp_scout develop "Jesse Banner"     # one stored player
+python -m ootp_scout develop "Banner" --age 24.84 --ovr 39 --pot 56 \
+    --tool Contact=45/60 --tool "Avoid K=40/65" --dev-risk low
+```
+
+**How it works.** OOTP doesn't publish its development formula, so this is
+an estimate built from what is public. Under the default settings,
+development usually ends around 25 and aging starts around 30. Leagues that
+have run for years report that improvement slows from about 24 and players
+peak at 26-28. The model gives each age a share of the remaining gap that a
+player closes per year: over 40% in his early 20s, about 30% at 24, 20% at
+25, 10% at 26, and nothing from 28. Where he ends up is spread around that
+expectation. The spread is wider the more development he has left, the higher
+OOTP rates his development risk, and the worse his scouting accuracy.
+High work ethic speeds development (x1.25), as does high intelligence (x1.1).
+Low ratings slow it, and fragile players develop more slowly with a wider
+spread.
+
+**Match it to your save.** Game Settings > Players carries a development
+speed and a "development ends" target. Set the same values on the
+Development tab, or pass `--speed` and `--target` (`younger`, `default` or
+`older`). Moving the target to older adds about two years of growth to
+everyone.
+
+**Personality columns.** The four ratings views don't carry personality.
+Add Work Ethic, Intelligence and Injury Proneness to a custom view (headers
+`WE`, `INT`, `Prone`), and the tool reads them on import. Without them,
+everyone is treated as normal.
+
+**What it is not.** OOTP's potentials move as well. Talent Change Randomness
+can raise or lower them, and a player who stops developing usually has his
+potential cut to meet his current ratings. So "won't reach it" usually ends
+with his POT falling, not with him playing below it for years.
+
 ## Projected standings
 
 ```bash

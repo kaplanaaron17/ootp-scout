@@ -54,7 +54,8 @@ The window imports an export at one click - replacing the previous import
 and clearing out the old report files OOTP leaves behind - and opens on
 projections: WAR, wRC+ and the slash line for hitters, with WAR broken into
 batting, baserunning, fielding and positional runs; ERA, GS, IP and FIP for
-pitchers. The Underrated tab has the ranking against the scouting grade, and
+pitchers. The Underrated tab has the ranking against the scouting grade, the
+Development tab the chance each player reaches his potential, and
 tagging, player history, trades and spreadsheet export are on the toolbar.
 
 **From a checkout**, which also gets you the commands:

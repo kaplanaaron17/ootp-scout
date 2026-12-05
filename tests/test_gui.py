@@ -445,6 +445,28 @@ class WindowTest(unittest.TestCase):
         for wanted in ("ERA", "GS", "IP", "FIP", "WAR"):
             self.assertIn(wanted, headings)
 
+    def test_the_development_tab_and_the_check_by_hand(self):
+        """Current alone says what is missing; the by-hand check answers."""
+        self.window._import(BATTERS)
+        self.settle()
+        self.pump(3.0, until=lambda: self.window._busy == 0)
+        self.assertIn("potential", self.window.development_note.get())
+        self.assertEqual(self.window.development_tree.get_children(), ())
+
+        self.window.open_development_check()
+        check = next(w for w in self.window.winfo_children()
+                     if isinstance(w, self.gui.DevelopmentCheck))
+        for key, value in (("years", "24"), ("days", "305"), ("ovr", "39"),
+                           ("pot", "56"), ("now Contact", "45"),
+                           ("pot Contact", "60")):
+            check.entries[key].insert(0, value)
+        check.choices["dev_risk"].set("low")
+        check.check()
+        shown = check.result.get("1.0", "end")
+        self.assertIn("Chance to reach his potential", shown)
+        self.assertIn("Contact", shown)
+        check.destroy()
+
     def test_the_tabs_carry_the_splits(self):
         self.window._import(BATTERS)
         self.settle()

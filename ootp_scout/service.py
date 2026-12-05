@@ -13,8 +13,8 @@ import datetime as dt
 import os
 from dataclasses import dataclass, field
 
-from . import (database, fielding, flagging, pitching, projection, standings,
-               statline, tables, views)
+from . import (database, development, fielding, flagging, pitching,
+               projection, standings, statline, tables, views)
 
 # Below this many players there is nothing to fit a baseline against.
 MIN_PLAYERS = 5
@@ -33,6 +33,10 @@ SEEN_WINDOWS: dict[str, int | None] = {
 SCALE_BOUNDS = {"20 to 80": (20.0, 80.0), "1 to 100": (1.0, 100.0),
                 "1 to 20": (1.0, 20.0), "1 to 10": (1.0, 10.0),
                 "2 to 8": (2.0, 8.0), "1 to 5": (1.0, 5.0)}
+
+
+# Where a player's development factors sit in his stored ratings.
+TRAIT_PREFIX = "trait "
 
 
 class ScoutError(RuntimeError):
@@ -159,6 +163,11 @@ def import_export(path: str, *, league: str | None = None, tag: str = "",
             stored.update(fielding.position_fields(stored, ratings,
                                                    rating_scale))
         age = row.age
+        ratings = {c: row.values.get(c, "") for c in view.rating_columns}
+        # Personality and injury, when the view carries them. Stored beside
+        # the ratings under lower-case keys, which sort after the ratings.
+        for trait, level in development.read_traits(row.values).items():
+            ratings[TRAIT_PREFIX + trait] = level
         observations.append(database.Observation(
             name=row.name, mode=view.mode, role=view.role,
             league=resolved_league, tag=tag or "",
@@ -167,8 +176,7 @@ def import_export(path: str, *, league: str | None = None, tag: str = "",
             grade=row.grade, war=found.war,
             rwar=rwar.get(row.name.strip().lower()),
             scouting_accuracy=row.scouting_accuracy, scale=scale,
-            ratings={c: row.values.get(c, "") for c in view.rating_columns},
-            projected=stored))
+            ratings=ratings, projected=stored))
 
     connection = database.connect(db)
     removed = 0
@@ -618,3 +626,99 @@ def compare(side_a: list[str], side_b: list[str], **kwargs) -> dict:
         "a_gap": sum(f.residual for f in a),
         "b_gap": sum(f.residual for f in b),
     }
+
+
+@dataclass
+class DevelopmentRow:
+    """One player, current against potential, and what the model expects."""
+
+    name: str
+    team: str
+    position: str
+    role: str
+    age: int | None
+    scale: str
+    scouting: str
+    traits: dict[str, str]
+    outlook: development.Outlook
+
+    @property
+    def is_pitcher(self) -> bool:
+        return self.role == views.PITCHER
+
+
+@dataclass
+class DevelopmentTable:
+    league: str
+    rows: list[DevelopmentRow] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+def traits_of(ratings: dict[str, str]) -> dict[str, str]:
+    return {k[len(TRAIT_PREFIX):]: v for k, v in ratings.items()
+            if k.startswith(TRAIT_PREFIX) and v}
+
+
+def development_outlooks(*, league: str | None = None, team: str | None = None,
+                         seen: str | None = None, speed: float = 1.0,
+                         target: str = "default", db: str | None = None
+                         ) -> DevelopmentTable:
+    """Every player held on both current and potential ratings, with the
+    chance he reaches his potential.
+
+    Needs both imports: the current view gives where he is, the potential
+    view where the scout thinks he can get. A player in only one of them is
+    left out, and counted in the notes.
+    """
+    connection = database.connect(db)
+    try:
+        league = _choose_league(connection, league)
+        since = seen_cutoff(connection, league, seen)
+        now = {r["name_key"]: r for r in database.latest(
+            connection, mode=views.CURRENT, league=league, team=team,
+            seen_since=since)}
+        ceiling = {r["name_key"]: r for r in database.latest(
+            connection, mode=views.POTENTIAL, league=league, team=team,
+            seen_since=since)}
+    finally:
+        connection.close()
+
+    rows: list[DevelopmentRow] = []
+    for key, current in now.items():
+        potential = ceiling.get(key)
+        if potential is None or potential["role"] != current["role"]:
+            continue
+        current_ratings = database.to_ratings(current)
+        potential_ratings = database.to_ratings(potential)
+        traits = {**traits_of(potential_ratings), **traits_of(current_ratings)}
+        age = current["age"] if current["age"] is not None else potential["age"]
+        scale = current["scale"] or potential["scale"] or "20 to 80"
+        scouting = (current["scouting_accuracy"]
+                    or potential["scouting_accuracy"] or "")
+        view = development.outlook(
+            # A whole-year age is somewhere inside that year; take the middle.
+            (age + 0.5) if age is not None else 27.0,
+            current=current["grade"], potential=potential["grade"],
+            tools=development.tools_from(current["role"], current_ratings,
+                                         potential_ratings),
+            scale=scale, traits=traits, scouting=scouting,
+            speed=speed, target=target)
+        rows.append(DevelopmentRow(
+            name=current["name"], team=current["team"] or "",
+            position=current["position"] or "", role=current["role"],
+            age=age, scale=scale, scouting=scouting, traits=traits,
+            outlook=view))
+
+    notes = []
+    only = len(set(now) ^ set(ceiling))
+    if not now or not ceiling:
+        missing = "current" if not now else "potential"
+        notes.append(f"No {missing} ratings imported for this league. Import "
+                     "both the ratings view and its (Potential) view to see "
+                     "who will reach his potential.")
+    elif only:
+        notes.append(f"{only} player(s) appear in only one of the current and "
+                     "potential imports and are left out.")
+    rows.sort(key=lambda r: (r.outlook.chance is None,
+                             -(r.outlook.chance or 0.0)))
+    return DevelopmentTable(league=league, rows=rows, notes=notes)

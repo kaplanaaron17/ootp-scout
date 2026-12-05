@@ -16,7 +16,7 @@ import sys
 
 from datetime import datetime
 
-from . import (clipboard, database, flagging, pitching, projection,
+from . import (clipboard, database, development, flagging, pitching, projection,
                projections, reports, service, spreadsheet, statline,
                tables, views)
 
@@ -152,6 +152,42 @@ def build_parser() -> argparse.ArgumentParser:
                       help="differential (in standard deviations) that counts "
                            "as a strong flag in the spreadsheet "
                            f"(default: {spreadsheet.STRONG_Z})")
+    develop = subparsers.add_parser(
+        "develop", help="the chance players reach their potential",
+        description="Who will reach his potential. Name a stored player, "
+                    "give --age/--ovr/--pot to check one by hand, or neither "
+                    "to list the league. Stored players need both a current "
+                    "and a potential ratings import.")
+    develop.add_argument("name", nargs="?", default=None,
+                         help="full or partial player name")
+    develop.add_argument("--age", type=float, default=None,
+                         help="age, with a fraction for days: 24 years 305 "
+                              "days is 24.84")
+    develop.add_argument("--ovr", type=float, help="current overall")
+    develop.add_argument("--pot", type=float, help="potential overall")
+    develop.add_argument("--tool", action="append", default=[],
+                         metavar="NAME=NOW/POT",
+                         help="a tool's current and potential, e.g. "
+                              "Contact=45/60 (repeatable)")
+    develop.add_argument("--scale", default="20 to 80",
+                         help="rating scale of the numbers given by hand")
+    develop.add_argument("--work-ethic", choices=("high", "normal", "low"))
+    develop.add_argument("--intelligence", choices=("high", "normal", "low"))
+    develop.add_argument("--injury", choices=tuple(development.INJURY))
+    develop.add_argument("--dev-risk", choices=tuple(development.DEV_RISK),
+                         help="OOTP's Development Risk")
+    develop.add_argument("--scouting", default=None,
+                         help="scouting accuracy (Very High, High, ...)")
+    develop.add_argument("--speed", type=float, default=1.0,
+                         help="the league's development speed (default 1.0)")
+    develop.add_argument("--target", choices=tuple(development.TARGETS),
+                         default="default",
+                         help="the league's 'development ends' target")
+    develop.add_argument("--team", default=None)
+    develop.add_argument("--league", default=None)
+    develop.add_argument("--limit", type=int, default=40)
+    develop.add_argument("--db", default=None)
+
     lookup = subparsers.add_parser(
         "lookup", help="look a player up in the database")
     lookup.add_argument("name", help="full or partial player name")
@@ -1289,6 +1325,70 @@ def _flag_locally(args, report, view, rows, problems) -> int:
                             scale, header=header)
 
 
+def _tool_pairs(raw: list[str]) -> list[tuple[str, float, float]]:
+    pairs = []
+    for item in raw:
+        name, _, numbers = item.partition("=")
+        now, _, ceiling = numbers.partition("/")
+        try:
+            pairs.append((name.strip(), float(now), float(ceiling)))
+        except ValueError:
+            raise SystemExit(f"--tool {item!r}: expected NAME=NOW/POT, "
+                             "e.g. Contact=45/60")
+    return pairs
+
+
+def command_develop(args: argparse.Namespace) -> int:
+    if args.age is not None:
+        traits = {k: v for k, v in (("work_ethic", args.work_ethic),
+                                    ("intelligence", args.intelligence),
+                                    ("injury", args.injury),
+                                    ("dev_risk", args.dev_risk)) if v}
+        view = development.outlook(
+            args.age, current=args.ovr, potential=args.pot,
+            tools=_tool_pairs(args.tool), scale=args.scale, traits=traits,
+            scouting=args.scouting, speed=args.speed, target=args.target)
+        print("\n".join(development.describe(args.name or "Player", view)))
+        return 0
+
+    try:
+        table = service.development_outlooks(
+            league=args.league, team=args.team, speed=args.speed,
+            target=args.target, db=args.db)
+    except service.ScoutError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    for note in table.notes:
+        print(f"NOTE: {note}")
+    rows = table.rows
+    if args.name:
+        wanted = args.name.strip().lower()
+        rows = [r for r in rows if wanted in r.name.lower()]
+        if not rows:
+            print(f"No player matching {args.name!r} has both current and "
+                  "potential ratings stored.")
+            return 1
+        if len(rows) <= 3:
+            for row in rows:
+                print("\n".join(development.describe(
+                    f"{row.name} ({row.position}, {row.team or 'no team'})",
+                    row.outlook, row.scale)))
+                print()
+            return 0
+    header = (f"{'Player':<24} {'Pos':<4} {'Age':>3} {'OVR':>4} {'POT':>4} "
+              f"{'Peak':>5} {'Chance':>7}  Verdict")
+    print(header)
+    print("-" * len(header))
+    for row in rows[:args.limit]:
+        o = row.outlook
+        print(f"{row.name[:24]:<24} {row.position:<4} "
+              f"{row.age if row.age is not None else '':>3} "
+              f"{o.current or 0:>4.0f} {o.potential or 0:>4.0f} "
+              f"{o.expected_peak or 0:>5.0f} "
+              f"{development.percent(o.chance):>7}  {o.verdict}")
+    return 0
+
+
 def command_leagues(args: argparse.Namespace) -> int:
     connection = database.connect(args.db)
     try:
@@ -1357,6 +1457,8 @@ def main(argv: list[str] | None = None) -> int:
         return command_prepare(args)
     if args.command == "lookup":
         return command_lookup(args)
+    if args.command == "develop":
+        return command_develop(args)
     if args.command == "report":
         return command_report(args)
     if args.command == "standings":
