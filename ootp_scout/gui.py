@@ -18,7 +18,7 @@ import tkinter as tk
 import traceback
 from tkinter import filedialog, messagebox, ttk
 
-from . import fielding, reports, service, spreadsheet, statline
+from . import development, fielding, reports, service, spreadsheet, statline
 
 TITLE = "OOTP Scout"
 
@@ -151,6 +151,27 @@ PITCHER_PROJECTION = [
 PROJECTION_TABS = {"hitters": ("Hitting projections", HITTER_PROJECTION),
                    "pitchers": ("Pitching projections", PITCHER_PROJECTION)}
 
+# The Development tab: current against potential, and the model's verdict.
+DEVELOPMENT_COLUMNS = [
+    ("name", "Player", 165),
+    ("team", "Team", 120),
+    ("position", "Pos", 45),
+    ("age", "Age", 45),
+    ("current", "OVR", 50),
+    ("potential", "POT", 50),
+    ("gap", "Gap", 50),
+    ("peak", "Exp peak", 70),
+    ("chance", "Chance", 65),
+    ("closes", "Closes", 60),
+    ("work_ethic", "WE", 60),
+    ("intelligence", "INT", 60),
+    ("injury", "Prone", 70),
+    ("dev_risk", "Dev risk", 70),
+    ("verdict", "Verdict", 330),
+]
+DEVELOPMENT_TINTS = {"likely": "#c7efce", "possible": "#fff2cc",
+                     "unlikely": "#fce4d6"}
+
 # Row tints, matching the spreadsheet so the two read alike.
 TAGS = {
     "strong_up": "#c7efce",
@@ -182,6 +203,9 @@ class ScoutWindow(tk.Tk):
                                                    "pitchers": {}}
         self._projection_sort: dict[str, tuple] = {
             "hitters": ("war", True), "pitchers": ("war", True)}
+        self._developing: list = []
+        self._development_items: dict = {}
+        self._development_sort: tuple = ("chance", True)
 
         self._build_toolbar()
         self._build_filters()
@@ -309,7 +333,52 @@ class ScoutWindow(tk.Tk):
         frame = ttk.Frame(self.tabs)
         self.tabs.add(frame, text="Underrated")
         self._build_table(frame)
+        frame = ttk.Frame(self.tabs)
+        self.tabs.add(frame, text="Development")
+        self._build_development(frame)
         self.projection_note = tk.StringVar(value="")
+
+    def _build_development(self, frame):
+        """Who will reach his potential, and a by-hand check for anyone."""
+        bar = ttk.Frame(frame, padding=(0, 6))
+        bar.grid(row=0, column=0, columnspan=2, sticky="ew")
+        ttk.Label(bar, text="League development speed").pack(side="left")
+        self.dev_speed = ttk.Spinbox(bar, width=6, from_=0.1, to=3.0,
+                                     increment=0.05, format="%.3f")
+        self.dev_speed.set("1.000")
+        self.dev_speed.pack(side="left", padx=(4, 12))
+        ttk.Label(bar, text="Development ends").pack(side="left")
+        self.dev_target = ttk.Combobox(bar, width=9, state="readonly",
+                                       values=list(development.TARGETS))
+        self.dev_target.set("default")
+        self.dev_target.pack(side="left", padx=(4, 12))
+        ttk.Button(bar, text="Apply",
+                   command=self.refresh_development).pack(side="left")
+        ttk.Button(bar, text="Check a player by hand…",
+                   command=self.open_development_check).pack(side="right")
+        self.development_note = tk.StringVar(value=(
+            "Needs both a current and a potential ratings import."))
+        ttk.Label(bar, textvariable=self.development_note).pack(
+            side="left", padx=(12, 0))
+
+        inner = ttk.Frame(frame)
+        inner.grid(row=1, column=0, sticky="nsew")
+        frame.rowconfigure(1, weight=1)
+        frame.columnconfigure(0, weight=1)
+        tree = ttk.Treeview(inner, show="headings", selectmode="browse",
+                            columns=[c[0] for c in DEVELOPMENT_COLUMNS])
+        for key, heading, width in DEVELOPMENT_COLUMNS:
+            tree.heading(key, text=heading,
+                         command=lambda k=key: self.sort_development(k))
+            tree.column(key, width=width, stretch=key == "verdict",
+                        anchor="w" if key in ("name", "team", "verdict")
+                        else "center")
+        for name, colour in DEVELOPMENT_TINTS.items():
+            tree.tag_configure(name, background=colour)
+        tree.bind("<Double-1>", lambda _e: self.open_development_card())
+        tree.bind("<Return>", lambda _e: self.open_development_card())
+        self._scrolled(inner, tree)
+        self.development_tree = tree
 
     def _projection_table(self, frame, kind) -> ttk.Treeview:
         tree = ttk.Treeview(frame, show="headings", selectmode="browse")
@@ -471,6 +540,7 @@ class ScoutWindow(tk.Tk):
             if names:
                 self.refresh_projections()
                 self.refresh_ranking()
+                self.refresh_development()
             else:
                 self._clear_projections()
                 self.status.set("Nothing stored yet - import an export.")
@@ -553,6 +623,129 @@ class ScoutWindow(tk.Tk):
     def refresh_all(self):
         self.refresh_projections()
         self.refresh_ranking()
+        self.refresh_development()
+
+    # --- development -------------------------------------------------------
+
+    def _development_settings(self) -> tuple[float, str]:
+        try:
+            speed = float(self.dev_speed.get())
+        except ValueError:
+            speed = 1.0
+        return (speed if speed > 0 else 1.0), (self.dev_target.get()
+                                               or "default")
+
+    def refresh_development(self):
+        options = self._filters()
+        speed, target = self._development_settings()
+
+        def work():
+            return service.development_outlooks(
+                league=options["league"], team=options["team"],
+                seen=options["seen"], speed=speed, target=target,
+                db=options["db"])
+
+        def done(table):
+            self._developing = table.rows
+            self._sort_development()
+            self._redraw_development()
+            self.development_note.set(" ".join(table.notes))
+            index = self.tabs.index("end") - 1
+            self.tabs.tab(index, text=f"Development ({len(table.rows)})")
+
+        def failed(_error):
+            self._developing = []
+            self._redraw_development()
+
+        self._run(work, done, "Projecting development…", on_error=failed)
+
+    @staticmethod
+    def _development_value(row, column):
+        o = row.outlook
+        values = {
+            "name": row.name, "team": row.team, "position": row.position,
+            "age": row.age, "current": o.current, "potential": o.potential,
+            "gap": (None if o.current is None or o.potential is None
+                    else o.potential - o.current),
+            "peak": o.expected_peak, "chance": o.chance,
+            "closes": o.share_closed,
+            "work_ethic": row.traits.get("work_ethic"),
+            "intelligence": row.traits.get("intelligence"),
+            "injury": row.traits.get("injury"),
+            "dev_risk": row.traits.get("dev_risk"),
+            "verdict": o.verdict,
+        }
+        return values.get(column)
+
+    def _sort_development(self):
+        column, reverse = self._development_sort
+        has = [r for r in self._developing
+               if self._development_value(r, column) is not None]
+        lacks = [r for r in self._developing
+                 if self._development_value(r, column) is None]
+        self._developing = sorted(
+            has, key=lambda r: self._development_value(r, column),
+            reverse=reverse) + lacks
+
+    def sort_development(self, column: str):
+        current, reverse = self._development_sort
+        if column == current:
+            reverse = not reverse
+        else:
+            reverse = column not in ("name", "team", "position", "age",
+                                     "verdict")
+        self._development_sort = (column, reverse)
+        self._sort_development()
+        self._redraw_development()
+
+    def _redraw_development(self):
+        tree = self.development_tree
+        tree.delete(*tree.get_children())
+        wanted = self.find.get().strip().lower()
+        items = {}
+        for row in self._developing:
+            if wanted and wanted not in row.name.lower():
+                continue
+            o = row.outlook
+            gap = self._development_value(row, "gap")
+            tint = ""
+            if o.chance is not None and gap is not None and gap > 1:
+                tint = ("likely" if o.chance >= 0.6 else
+                        "possible" if o.chance >= 0.3 else
+                        "unlikely" if o.chance < 0.1 else "")
+            item = tree.insert("", "end", tags=((tint,) if tint else ()),
+                               values=(
+                row.name, row.team, row.position,
+                row.age if row.age is not None else "",
+                f"{o.current:.0f}" if o.current is not None else "",
+                f"{o.potential:.0f}" if o.potential is not None else "",
+                f"{gap:+.0f}" if gap is not None else "",
+                f"{o.expected_peak:.0f}" if o.expected_peak is not None
+                else "",
+                development.percent(o.chance),
+                f"{o.share_closed:.0%}",
+                (row.traits.get("work_ethic") or "").title(),
+                (row.traits.get("intelligence") or "").title(),
+                (row.traits.get("injury") or "").title(),
+                (row.traits.get("dev_risk") or "").title(),
+                o.verdict))
+            items[item] = row
+        self._development_items = items
+
+    def open_development_card(self):
+        tree = self.development_tree
+        chosen = tree.focus() or (tree.selection() or [None])[0]
+        row = self._development_items.get(chosen)
+        if row is None:
+            return
+        lines = development.describe(
+            f"{row.name} ({row.position}, {row.team or 'no team'})",
+            row.outlook, row.scale)
+        lines += ["", development.CAVEAT]
+        messagebox.showinfo(TITLE, "\n".join(lines))
+
+    def open_development_check(self):
+        DevelopmentCheck(self)
 
     def refresh_projections(self):
         options = self._filters()
@@ -596,6 +789,7 @@ class ScoutWindow(tk.Tk):
     def _redraw_all(self):
         self._redraw()
         self._redraw_projections()
+        self._redraw_development()
 
     def _redraw_projections(self):
         wanted = self.find.get().strip().lower()
@@ -1026,6 +1220,92 @@ class ScoutWindow(tk.Tk):
             messagebox.showinfo(TITLE, "\n".join(lines))
 
         self._run(work, done, "Weighing…")
+
+
+class DevelopmentCheck(tk.Toplevel):
+    """Type a player's numbers in and see his chance - no import needed."""
+
+    TOOLS = ("Contact", "Gap", "Power", "Eye", "Avoid K")
+
+    def __init__(self, parent: "ScoutWindow"):
+        super().__init__(parent)
+        self.title("Check a player")
+        self.parent = parent
+        body = ttk.Frame(self, padding=12)
+        body.pack(fill="both", expand=True)
+        self.entries: dict[str, ttk.Entry] = {}
+
+        def entry(row, label, key, width=8, column=0):
+            ttk.Label(body, text=label).grid(row=row, column=column,
+                                             sticky="w", pady=2)
+            widget = ttk.Entry(body, width=width)
+            widget.grid(row=row, column=column + 1, sticky="w", padx=(4, 12))
+            self.entries[key] = widget
+
+        entry(0, "Age (years)", "years")
+        entry(0, "and days", "days", column=2)
+        entry(1, "Overall now", "ovr")
+        entry(1, "Potential", "pot", column=2)
+        ttk.Label(body, text="Tools, now / potential (optional; for a "
+                             "pitcher use Stuff, Movement, Control)").grid(
+            row=2, column=0, columnspan=4, sticky="w", pady=(8, 2))
+        for index, tool in enumerate(self.TOOLS):
+            entry(3 + index, tool, f"now {tool}")
+            entry(3 + index, "/", f"pot {tool}", column=2)
+        self.choices: dict[str, ttk.Combobox] = {}
+        row = 3 + len(self.TOOLS)
+        for label, key, values in (
+                ("Work ethic", "work_ethic", ("", "high", "normal", "low")),
+                ("Intelligence", "intelligence", ("", "high", "normal",
+                                                  "low")),
+                ("Injury proneness", "injury", ("",) + tuple(
+                    development.INJURY)),
+                ("Development risk", "dev_risk", ("",) + tuple(
+                    development.DEV_RISK)),
+                ("Scouting accuracy", "scouting", ("",) + tuple(
+                    s.title() for s in development.SCOUTING))):
+            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w",
+                                             pady=2)
+            box = ttk.Combobox(body, width=12, state="readonly", values=values)
+            box.grid(row=row, column=1, columnspan=2, sticky="w", padx=(4, 0))
+            self.choices[key] = box
+            row += 1
+        ttk.Button(body, text="Check", command=self.check).grid(
+            row=row, column=0, pady=(10, 0), sticky="w")
+        self.result = tk.Text(body, width=64, height=16, wrap="word")
+        self.result.grid(row=row + 1, column=0, columnspan=4, pady=(8, 0))
+
+    def _number(self, key):
+        text = self.entries[key].get().strip()
+        try:
+            return float(text) if text else None
+        except ValueError:
+            return None
+
+    def check(self):
+        years = self._number("years")
+        if years is None:
+            self._show("Enter his age.")
+            return
+        age = years + (self._number("days") or 0) / 365.0
+        tools = [(tool, self._number(f"now {tool}"), self._number(f"pot {tool}"))
+                 for tool in self.TOOLS]
+        tools = [t for t in tools if t[1] is not None and t[2] is not None]
+        traits = {k: self.choices[k].get() for k in
+                  ("work_ethic", "intelligence", "injury", "dev_risk")
+                  if self.choices[k].get()}
+        speed, target = self.parent._development_settings()
+        view = development.outlook(
+            age, current=self._number("ovr"), potential=self._number("pot"),
+            tools=tools, traits=traits,
+            scouting=self.choices["scouting"].get() or None,
+            speed=speed, target=target)
+        self._show("\n".join(development.describe("Player", view)
+                             + ["", development.CAVEAT]))
+
+    def _show(self, text):
+        self.result.delete("1.0", "end")
+        self.result.insert("1.0", text)
 
 
 def _columns(pairs, per_row: int = 6) -> list[str]:
